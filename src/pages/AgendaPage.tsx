@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { format, addDays, subDays, isToday } from 'date-fns';
 import { es } from 'date-fns/locale';
 import {
-  ChevronLeft, ChevronRight, Plus, Clock, Car, Wrench, MoreVertical, Zap,
+  ChevronLeft, ChevronRight, Plus, Clock, Car, Wrench, MoreVertical, Zap, Globe,
 } from 'lucide-react';
 import PageLayout from '@/components/PageLayout';
 import { useCitas } from '@/hooks/useCitas';
@@ -74,9 +74,17 @@ const CitaCard = ({ cita, onEstadoChange, onCancel }: CitaCardProps) => {
             </p>
             <p className="text-muted-foreground text-xs mt-0.5">{cita.clientes?.telefono}</p>
           </div>
-          <Badge className={cn('text-xs shrink-0 border-0', cfg.color)}>
-            {cfg.label}
-          </Badge>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {cita.origen === 'web' && (
+              <Badge className="text-xs border-0 bg-sky-500/15 text-sky-400 gap-1">
+                <Globe className="h-2.5 w-2.5" />
+                Web
+              </Badge>
+            )}
+            <Badge className={cn('text-xs border-0', cfg.color)}>
+              {cfg.label}
+            </Badge>
+          </div>
         </div>
 
         <div className="flex flex-wrap gap-x-4 gap-y-1 mt-2">

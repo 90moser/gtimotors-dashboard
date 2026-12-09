@@ -74,6 +74,7 @@ export interface Cita {
   estado: EstadoCita;
   precio_final?: number;
   notas?: string;
+  origen?: string | null;
   created_at: string;
   updated_at: string;
   clientes?: Cliente;
