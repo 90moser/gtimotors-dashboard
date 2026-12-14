@@ -116,6 +116,15 @@ const NuevaCitaDialog = ({ open, onClose, fechaDefault, telefonoInicial }: Props
     }
   };
 
+  const fetchHorasOcupadas = async (f: string) => {
+    const { data } = await supabase
+      .from('citas')
+      .select('hora')
+      .eq('fecha', f)
+      .neq('estado', 'cancelado');
+    setHorasOcupadas((data ?? []).map((c: { hora: string }) => String(c.hora).substring(0, 5)));
+  };
+
   useEffect(() => {
     if (!open) return;
     // Reset al abrir
@@ -135,21 +144,19 @@ const NuevaCitaDialog = ({ open, onClose, fechaDefault, telefonoInicial }: Props
       .order('nombre')
       .then(({ data }) => setServicios((data as Servicio[]) ?? []));
 
+    // Cargar horas ocupadas para la fecha inicial
+    if (fechaDefault) {
+      const dateDefault = new Date(fechaDefault + 'T12:00:00');
+      setIsSabado(dateDefault.getDay() === 6);
+      fetchHorasOcupadas(fechaDefault);
+    }
+
     if (telefonoInicial) {
       setTelefono(telefonoInicial);
       buscarClientePorTelefono(telefonoInicial);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, fechaDefault, telefonoInicial]);
-
-  const fetchHorasOcupadas = async (f: string) => {
-    const { data } = await supabase
-      .from('citas')
-      .select('hora')
-      .eq('fecha', f)
-      .neq('estado', 'cancelado');
-    setHorasOcupadas((data ?? []).map((c: { hora: string }) => String(c.hora).substring(0, 5)));
-  };
 
   const handleFechaChange = (val: string) => {
     if (!val) { setFecha(''); setIsSabado(false); return; }
@@ -264,9 +271,11 @@ const NuevaCitaDialog = ({ open, onClose, fechaDefault, telefonoInicial }: Props
       toast.success('Cita creada correctamente');
       onClose();
     } catch (err: unknown) {
-      const pg = err as { code?: string };
+      const pg = err as { code?: string; message?: string };
       if (pg?.code === '23505') {
         toast.error('Ya existe un cliente o vehículo con esos datos');
+      } else if (pg?.code === 'P0001' && pg?.message) {
+        toast.error(pg.message);
       } else {
         toast.error('Error al crear la cita');
       }
