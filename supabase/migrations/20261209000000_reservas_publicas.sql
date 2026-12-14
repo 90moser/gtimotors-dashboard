@@ -126,6 +126,15 @@ BEGIN
     RETURN NEW;
   END IF;
 
+  -- En UPDATE, solo validar si cambia el horario o si se reactiva una cita cancelada
+  -- (evita bloquear cambios de estado en slots duplicados históricos)
+  IF TG_OP = 'UPDATE'
+     AND NEW.fecha = OLD.fecha
+     AND NEW.hora  = OLD.hora
+     AND OLD.estado <> 'cancelado' THEN
+    RETURN NEW;
+  END IF;
+
   -- Lock de transacción por slot para serializar reservas simultáneas
   PERFORM pg_advisory_xact_lock(
     hashtext(NEW.fecha::text || '|' || NEW.hora::text)::bigint

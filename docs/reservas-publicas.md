@@ -2,7 +2,8 @@
 
 **Data:** 2026-12-14 (rev. ajustes)  
 **Branch:** `claude/review-roadmap-46n3B`  
-**Migração:** `supabase/migrations/20261209000000_reservas_publicas.sql`
+**Migração:** `supabase/migrations/20261209000000_reservas_publicas.sql`  
+**Estado:** ✅ Migração já executada em produção em 14/12/2026
 
 ---
 
