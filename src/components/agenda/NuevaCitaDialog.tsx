@@ -264,9 +264,11 @@ const NuevaCitaDialog = ({ open, onClose, fechaDefault, telefonoInicial }: Props
       toast.success('Cita creada correctamente');
       onClose();
     } catch (err: unknown) {
-      const pg = err as { code?: string };
+      const pg = err as { code?: string; message?: string };
       if (pg?.code === '23505') {
         toast.error('Ya existe un cliente o vehículo con esos datos');
+      } else if (pg?.code === 'P0001' && pg?.message) {
+        toast.error(pg.message);
       } else {
         toast.error('Error al crear la cita');
       }

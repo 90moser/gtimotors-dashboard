@@ -1,7 +1,6 @@
 -- =============================================================================
 -- Migración: reservas_publicas
--- Habilita reservas online desde el site público (TanStack Start / Vercel)
--- mediante funciones SECURITY DEFINER que validan cada campo antes de escribir.
+-- Habilita reservas online desde el site público (TanStack Start / Vercel).
 -- La anon key solo puede invocar las funciones y leer la vista servicios_publicos.
 -- =============================================================================
 
@@ -28,8 +27,7 @@ BEGIN
 END $$;
 
 -- ── 2. servicios: política RLS para anon (solo servicios públicos) ───────────
--- Permite que el anon pueda SELECT desde la view, pero solo ve filas públicas.
--- La vista restringe además las columnas visibles.
+-- La vista restringe además las columnas visibles al exterior.
 
 DROP POLICY IF EXISTS "anon_read_public_servicios" ON servicios;
 CREATE POLICY "anon_read_public_servicios" ON servicios
@@ -112,7 +110,51 @@ WHERE nombre NOT IN (
 
 ALTER TABLE citas ADD COLUMN IF NOT EXISTS origen TEXT DEFAULT 'app';
 
--- ── 6. Función horas_ocupadas ────────────────────────────────────────────────
+-- ── 6. Trigger: una sola cita por horario (app + site) ───────────────────────
+-- Protege contra reservas duplicadas tanto desde el dashboard interno
+-- como desde el site público. Usa pg_advisory_xact_lock para serializar
+-- inserts y updates concurrentes en el mismo slot.
+-- NO crea índice único (pueden existir duplicados históricos).
+
+CREATE OR REPLACE FUNCTION citas_no_duplicar_horario()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  -- Si el nuevo estado es cancelado, no hay conflicto posible
+  IF NEW.estado = 'cancelado' THEN
+    RETURN NEW;
+  END IF;
+
+  -- Lock de transacción por slot para serializar reservas simultáneas
+  PERFORM pg_advisory_xact_lock(
+    hashtext(NEW.fecha::text || '|' || NEW.hora::text)::bigint
+  );
+
+  -- Verificar si ya existe otra cita no cancelada en el mismo slot
+  IF EXISTS (
+    SELECT 1 FROM citas
+    WHERE fecha   = NEW.fecha
+      AND hora    = NEW.hora
+      AND estado != 'cancelado'
+      AND id     != NEW.id
+  ) THEN
+    RAISE EXCEPTION 'Ese horario ya tiene una cita'
+      USING ERRCODE = 'P0001';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_citas_no_duplicar_horario ON citas;
+CREATE TRIGGER trg_citas_no_duplicar_horario
+  BEFORE INSERT OR UPDATE OF fecha, hora, estado
+  ON citas
+  FOR EACH ROW
+  EXECUTE FUNCTION citas_no_duplicar_horario();
+
+-- ── 7. Función horas_ocupadas ────────────────────────────────────────────────
 -- Devuelve solo las horas de las citas no canceladas en un día.
 -- No expone ningún dato personal. SECURITY DEFINER para bypassar RLS.
 
@@ -131,9 +173,22 @@ $$;
 REVOKE EXECUTE ON FUNCTION horas_ocupadas(date) FROM PUBLIC;
 GRANT  EXECUTE ON FUNCTION horas_ocupadas(date) TO   anon;
 
--- ── 7. Función crear_cita_publica ─────────────────────────────────────────────
+-- ── 8. Función auxiliar es_dia_reserva_online ─────────────────────────────────
+-- Martes–viernes = TRUE. Lunes, sábado y domingo = FALSE.
+-- IMMUTABLE para facilitar ajustes futuros de calendario.
+
+CREATE OR REPLACE FUNCTION es_dia_reserva_online(p_fecha date)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT EXTRACT(DOW FROM p_fecha)::INTEGER BETWEEN 2 AND 5;
+$$;
+
+-- ── 9. Función crear_cita_publica ─────────────────────────────────────────────
 -- Recibe los datos mínimos del formulario web, valida todo y crea
 -- cliente + vehículo + cita de forma atómica. Devuelve el UUID de la cita.
+-- Toda la validación de fecha/hora usa la zona horaria de Madrid.
 
 CREATE OR REPLACE FUNCTION crear_cita_publica(
   p_nombre      TEXT,
@@ -150,15 +205,17 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_tel_norm   TEXT;
-  v_matricula  TEXT;
-  v_dow        INTEGER;
-  v_servicio   RECORD;
-  v_cliente_id UUID;
-  v_vehiculo_id UUID;
-  v_cita_id    UUID;
-  v_nombre_arr TEXT[];
-  v_nombre_cl  TEXT;
+  v_now_madrid   TIMESTAMPTZ := now() AT TIME ZONE 'Europe/Madrid';
+  v_today        DATE        := (now() AT TIME ZONE 'Europe/Madrid')::date;
+  v_time_now     TIME        := (now() AT TIME ZONE 'Europe/Madrid')::time;
+  v_tel_norm     TEXT;
+  v_matricula    TEXT;
+  v_servicio     RECORD;
+  v_cliente_id   UUID;
+  v_vehiculo_id  UUID;
+  v_cita_id      UUID;
+  v_nombre_arr   TEXT[];
+  v_nombre_cl    TEXT;
   v_apellidos_cl TEXT;
 BEGIN
 
@@ -193,51 +250,46 @@ BEGIN
       USING ERRCODE = 'P0001';
   END IF;
 
-  -- ── Validar fecha ───────────────────────────────────────────────────────
-  IF p_fecha < CURRENT_DATE THEN
+  -- ── Validar fecha (hora de Madrid) ──────────────────────────────────────
+  IF p_fecha < v_today THEN
     RAISE EXCEPTION 'No se pueden crear citas en fechas pasadas'
       USING ERRCODE = 'P0001';
   END IF;
-  IF p_fecha > CURRENT_DATE + INTERVAL '60 days' THEN
+  IF p_fecha > v_today + INTERVAL '60 days' THEN
     RAISE EXCEPTION 'Solo se pueden hacer reservas con un máximo de 60 días de antelación'
       USING ERRCODE = 'P0001';
   END IF;
 
-  -- ── Validar día de la semana y horario ──────────────────────────────────
-  v_dow := EXTRACT(DOW FROM p_fecha)::INTEGER; -- 0=dom, 1=lun…, 6=sáb
-
-  IF v_dow = 0 THEN
+  -- ── Validar día: solo martes–viernes tienen reserva online ──────────────
+  IF EXTRACT(DOW FROM p_fecha)::INTEGER = 0 THEN
     RAISE EXCEPTION 'Los domingos estamos cerrados'
       USING ERRCODE = 'P0001';
   END IF;
 
-  -- Slots de 30 minutos exactos
+  IF NOT es_dia_reserva_online(p_fecha) THEN
+    RAISE EXCEPTION 'Los lunes y sábados no hay reservas online. Escríbenos por WhatsApp al 665 05 86 33'
+      USING ERRCODE = 'P0001';
+  END IF;
+
+  -- ── Validar slots de 30 minutos exactos ─────────────────────────────────
   IF EXTRACT(MINUTE FROM p_hora) NOT IN (0, 30)
      OR EXTRACT(SECOND FROM p_hora) != 0 THEN
     RAISE EXCEPTION 'La hora debe ser en intervalos de 30 minutos (ej: 09:00, 09:30)'
       USING ERRCODE = 'P0001';
   END IF;
 
-  IF v_dow = 6 THEN
-    -- Sábado: 09:00–13:00
-    IF p_hora < '09:00'::TIME OR p_hora > '13:00'::TIME THEN
-      RAISE EXCEPTION 'Los sábados atendemos de 09:00 a 13:00'
-        USING ERRCODE = 'P0001';
-    END IF;
-  ELSE
-    -- Lunes–viernes: 08:00–13:00 y 16:00–19:00
-    IF NOT (
-      (p_hora >= '08:00'::TIME AND p_hora <= '13:00'::TIME)
-      OR
-      (p_hora >= '16:00'::TIME AND p_hora <= '19:00'::TIME)
-    ) THEN
-      RAISE EXCEPTION 'Fuera del horario. Atendemos de lunes a viernes de 08:00 a 13:00 y de 16:00 a 19:00'
-        USING ERRCODE = 'P0001';
-    END IF;
+  -- ── Validar horario: 08:00–12:30 y 16:00–18:30 ──────────────────────────
+  IF NOT (
+    (p_hora >= '08:00'::TIME AND p_hora < '13:00'::TIME)
+    OR
+    (p_hora >= '16:00'::TIME AND p_hora < '19:00'::TIME)
+  ) THEN
+    RAISE EXCEPTION 'Fuera del horario. Atendemos de martes a viernes de 08:00 a 12:30 y de 16:00 a 18:30'
+      USING ERRCODE = 'P0001';
   END IF;
 
-  -- Hora pasada (solo si es hoy)
-  IF p_fecha = CURRENT_DATE AND p_hora <= CURRENT_TIME THEN
+  -- ── Hora pasada (solo si es hoy, hora de Madrid) ─────────────────────────
+  IF p_fecha = v_today AND p_hora <= v_time_now THEN
     RAISE EXCEPTION 'Esa hora ya ha pasado. Elige una hora futura'
       USING ERRCODE = 'P0001';
   END IF;
@@ -264,7 +316,7 @@ BEGIN
     SELECT COUNT(*) FROM citas c
     JOIN clientes cl ON cl.id = c.cliente_id
     WHERE cl.telefono  = v_tel_norm
-      AND c.fecha     >= CURRENT_DATE
+      AND c.fecha     >= v_today
       AND c.estado    != 'cancelado'
   ) >= 3 THEN
     RAISE EXCEPTION 'Has alcanzado el máximo de reservas pendientes. Llámanos al 986 13 75 76 para más información'
@@ -291,8 +343,8 @@ BEGIN
 
   IF NOT FOUND THEN
     -- Separar nombre y apellidos (primer token = nombre, resto = apellidos)
-    v_nombre_arr := regexp_split_to_array(trim(p_nombre), '\s+');
-    v_nombre_cl  := v_nombre_arr[1];
+    v_nombre_arr   := regexp_split_to_array(trim(p_nombre), '\s+');
+    v_nombre_cl    := v_nombre_arr[1];
     v_apellidos_cl := CASE
       WHEN array_length(v_nombre_arr, 1) > 1
       THEN array_to_string(v_nombre_arr[2:], ' ')
@@ -318,6 +370,7 @@ BEGIN
   END IF;
 
   -- ── Crear cita ──────────────────────────────────────────────────────────
+  -- El trigger trg_citas_no_duplicar_horario actúa como guardia final.
   INSERT INTO citas (
     cliente_id,
     vehiculo_id,
@@ -354,22 +407,32 @@ REVOKE EXECUTE ON FUNCTION crear_cita_publica(TEXT, TEXT, TEXT, UUID, DATE, TIME
 GRANT  EXECUTE ON FUNCTION crear_cita_publica(TEXT, TEXT, TEXT, UUID, DATE, TIME, TEXT) TO   anon;
 
 -- =============================================================================
--- BLOQUE DE TEST — COMENTADO — ejecutar manualmente en SQL Editor si necesitas verificar
+-- BLOQUE DE TEST — COMENTADO — ejecutar manualmente en SQL Editor
 -- =============================================================================
 /*
--- 1. Verificar que la view devuelve solo servicios públicos
-SELECT * FROM servicios_publicos ORDER BY categoria, nombre;
+-- A. Listar citas con horario duplicado ANTES de ejecutar la migración
+--    (solo lectura; si devuelve filas, revísalas antes de crear el trigger)
+SELECT fecha, hora, COUNT(*) AS total, array_agg(id ORDER BY created_at) AS ids
+FROM citas
+WHERE estado != 'cancelado'
+GROUP BY fecha, hora
+HAVING COUNT(*) > 1
+ORDER BY fecha, hora;
 
--- 2. Ver horas ocupadas para mañana
+-- B. Ver servicios públicos
+SELECT nombre, precio, categoria FROM servicios_publicos ORDER BY categoria, nombre;
+
+-- C. Ver horas ocupadas para mañana (en zona horaria local del servidor)
 SELECT * FROM horas_ocupadas(CURRENT_DATE + 1);
 
--- 3. Crear cita de prueba (ajusta la fecha a un día laboral futuro y una hora libre)
+-- D. Crear cita de prueba en un martes–viernes futuro
 DO $$
 DECLARE
-  v_id UUID;
-  v_fecha DATE := (
-    SELECT d::date FROM generate_series(CURRENT_DATE + 1, CURRENT_DATE + 10, '1 day') d
-    WHERE EXTRACT(DOW FROM d) BETWEEN 1 AND 5
+  v_id          UUID;
+  v_fecha       DATE := (
+    SELECT d::date
+    FROM   generate_series(CURRENT_DATE + 1, CURRENT_DATE + 14, '1 day') d
+    WHERE  EXTRACT(DOW FROM d) BETWEEN 2 AND 5   -- martes–viernes
     LIMIT 1
   );
   v_servicio_id UUID := (SELECT id FROM servicios WHERE nombre = 'Lavado exprés' LIMIT 1);
@@ -386,19 +449,19 @@ BEGIN
   RAISE NOTICE 'Cita creada con ID: %', v_id;
 END $$;
 
--- 4. Verificar
+-- E. Verificar
 SELECT c.id, c.fecha, c.hora, c.estado, c.origen, c.precio_final,
        cl.nombre, cl.telefono, v.matricula, s.nombre AS servicio
-FROM citas c
-JOIN clientes cl ON cl.id = c.cliente_id
-JOIN vehiculos v  ON v.id  = c.vehiculo_id
-JOIN servicios s  ON s.id  = c.servicio_id
-WHERE c.origen = 'web'
+FROM   citas c
+JOIN   clientes cl ON cl.id = c.cliente_id
+JOIN   vehiculos v  ON v.id  = c.vehiculo_id
+JOIN   servicios s  ON s.id  = c.servicio_id
+WHERE  c.origen = 'web'
 ORDER BY c.created_at DESC
 LIMIT 5;
 
--- 5. Limpiar la cita de prueba
-DELETE FROM citas    WHERE origen = 'web' AND notas LIKE '%BORRAR%';
+-- F. Limpiar la cita de prueba
+DELETE FROM citas     WHERE origen = 'web' AND notas LIKE '%BORRAR%';
 DELETE FROM vehiculos WHERE matricula = 'TEST0001';
 DELETE FROM clientes  WHERE telefono  = '612345678';
 */
