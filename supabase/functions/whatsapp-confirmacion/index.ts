@@ -1,12 +1,17 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
-const TWILIO_ACCOUNT_SID    = Deno.env.get('TWILIO_ACCOUNT_SID')!;
-const TWILIO_AUTH_TOKEN     = Deno.env.get('TWILIO_AUTH_TOKEN')!;
-const TWILIO_FROM           = Deno.env.get('TWILIO_WHATSAPP_FROM')!;
-const twilioUrl             = `https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Messages.json`;
-const auth                  = btoa(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`);
-const TEMPLATE_CONFIRMACION = 'HXc1bb5aab4dceb12979320cb4da746939';
+const TWILIO_ACCOUNT_SID = Deno.env.get('TWILIO_ACCOUNT_SID')!;
+const TWILIO_AUTH_TOKEN  = Deno.env.get('TWILIO_AUTH_TOKEN')!;
+const TWILIO_FROM        = Deno.env.get('TWILIO_WHATSAPP_FROM')!;
+const twilioUrl          = `https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Messages.json`;
+const auth               = btoa(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`);
+
+// Template: "Confirmación de cita RSMotors" (vars: 1=nombre, 2=matrícula, 3=servicio, 4=fecha, 5=hora)
+const TEMPLATE_CONFIRMACION = 'HXe1f94f48ec226628ae40e09c3e3ab7d2';
+
+// Teléfono interno de la equipa (recibe notificação en texto libre — conversa iniciada pelo cliente)
+const EQUIPO_PHONE = '665058633';
 
 function normalizePhone(tel: string): string {
   const clean = String(tel).replace(/\D/g, '');
@@ -17,7 +22,7 @@ async function sendTemplate(to: string, contentSid: string, contentVariables: Re
   const resp = await fetch(twilioUrl, {
     method: 'POST',
     headers: {
-      'Authorization': `Basic ${auth}`,
+      Authorization: `Basic ${auth}`,
       'Content-Type': 'application/x-www-form-urlencoded',
     },
     body: new URLSearchParams({
@@ -36,7 +41,7 @@ async function sendText(to: string, body: string) {
   const resp = await fetch(twilioUrl, {
     method: 'POST',
     headers: {
-      'Authorization': `Basic ${auth}`,
+      Authorization: `Basic ${auth}`,
       'Content-Type': 'application/x-www-form-urlencoded',
     },
     body: new URLSearchParams({
@@ -50,6 +55,7 @@ async function sendText(to: string, body: string) {
   return result;
 }
 
+// Disparada por Database Webhook em INSERT na tabela citas.
 serve(async (req) => {
   try {
     const payload = await req.json();
@@ -79,27 +85,30 @@ serve(async (req) => {
 
     const cliente  = cita.clientes;
     const servicio = cita.servicios;
-    const fecha    = new Date(cita.fecha + 'T12:00:00')
+    const matricula = cita.vehiculos?.matricula ?? '';
+    const fecha = new Date(cita.fecha + 'T12:00:00')
       .toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long' });
-    const hora     = String(cita.hora).substring(0, 5);
+    const hora = String(cita.hora).substring(0, 5);
 
-    // Mensagem ao cliente via Content Template
+    // Mensagem ao cliente via Content Template (funciona fora da janela de 24h)
     await sendTemplate(cliente.telefono, TEMPLATE_CONFIRMACION, {
       '1': cliente.nombre,
-      '2': hora,
+      '2': matricula,
       '3': servicio.nombre,
       '4': fecha,
       '5': hora,
     });
 
-    // Notificação interna à equipa com texto livre (conversa iniciada pelo negócio)
+    // Notificação interna à equipa em texto livre
+    // (OK: a equipa inicia conversa — está dentro da janela 24h ou é sessão activa)
     await sendText(
-      '665058633',
+      EQUIPO_PHONE,
       `🆕 *Nueva cita recibida*\n\n` +
       `👤 ${cliente.nombre} ${cliente.apellidos}\n` +
       `📞 ${cliente.telefono}\n` +
       `📅 ${fecha} · ⏰ ${hora}\n` +
       `🔧 ${servicio.nombre}\n` +
+      `🚗 ${matricula || 'sin matrícula'}\n` +
       `💰 ${cita.precio_final}€\n` +
       `${cita.notas ? `📝 ${cita.notas}` : ''}`,
     );
